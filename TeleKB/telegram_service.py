@@ -100,24 +100,58 @@ class TelegramService:
                  self.is_connected = True
 
         if not self.is_connected:
-            return []
+            return [], None
              
+        entity = None
         try:
             entity = await self.client.get_entity(PeerChannel(channel_id))
-        except Exception as e:
-            print(f"Entity error {channel_id}: {e}")
-            return []
+        except Exception:
+            try:
+                entity = await self.client.get_entity(channel_id)
+            except Exception as e:
+                print(f"Entity error {channel_id}: {e}")
+                return [], None
+
+        current_title = getattr(entity, 'title', None)
 
         messages = []
         async for msg in self.client.iter_messages(entity, min_id=min_id, limit=limit, reverse=True): 
             if msg.message: 
                 messages.append(msg)
-        return messages
+        return messages, current_title
 
     def fetch_messages(self, channel_id, min_id=0, limit=None):
         self._wait_client()
         future = asyncio.run_coroutine_threadsafe(
             self._fetch_messages_coro(channel_id, min_id, limit), 
+            self.loop
+        )
+        return future.result()
+
+    async def _get_channel_title_coro(self, channel_id):
+        if not self.is_connected:
+             await self.client.connect()
+             if await self.client.is_user_authorized():
+                 self.is_connected = True
+
+        if not self.is_connected:
+            return None
+
+        try:
+            entity = await self.client.get_entity(PeerChannel(channel_id))
+            return getattr(entity, 'title', None)
+        except Exception:
+            try:
+                entity = await self.client.get_entity(channel_id)
+                return getattr(entity, 'title', None)
+            except Exception as e:
+                print(f"Get channel title error {channel_id}: {e}")
+                return None
+
+    def get_channel_title(self, channel_id):
+        self._wait_client()
+        future = asyncio.run_coroutine_threadsafe(
+            self._get_channel_title_coro(channel_id), 
             self.loop
         )
         return future.result()

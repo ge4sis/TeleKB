@@ -155,9 +155,14 @@ class MainWindow:
                 ch_title = ch['title']
                 last_id = ch['last_message_id']
                 
-                self.log(f"Processing channel: {ch_title} (Last ID: {last_id})")
+                messages, remote_title = self.telegram_service.fetch_messages(ch_id, min_id=last_id)
                 
-                messages = self.telegram_service.fetch_messages(ch_id, min_id=last_id)
+                if remote_title and remote_title != ch_title:
+                    self.log(f"  [Channel Title Updated] '{ch_title}' -> '{remote_title}'")
+                    self.db.update_channel_title(ch_id, remote_title)
+                    ch_title = remote_title
+
+                self.log(f"Processing channel: {ch_title} (Last ID: {last_id})")
                 self.log(f"  Found {len(messages)} new messages.")
                 
                 if not messages:
