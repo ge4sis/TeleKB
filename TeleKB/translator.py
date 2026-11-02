@@ -1,4 +1,5 @@
 import os
+import time
 from google import genai
 from .config import Config
 
@@ -7,18 +8,30 @@ class Translator:
         if Config.GEMINI_API_KEY:
             self.client = genai.Client(api_key=Config.GEMINI_API_KEY)
             # Priority list of models to try. Fall back to older/other versions if quota exceeded.
-            self.model_list = ["models/gemini-3.1-flash-lite", "models/gemini-2.5-flash-lite", "models/gemma-4-31b-it"]
+            self.model_list = [
+                "models/gemini-3.5-flash-lite",
+                "models/gemini-3.1-flash-lite",
+                "models/gemini-2.5-flash-lite"
+            ]
         else:
             self.client = None
+        self.model_cooldowns = {}
+        self.cooldown_seconds = 180  # 3 minutes cooldown when rate limited
 
     def translate_to_korean(self, text: str) -> str:
         if not text or not self.client:
             return ""
         
-        import time
         max_retries_per_model = 2
+        now = time.time()
         
-        for model_name in self.model_list:
+        # Determine model order: prioritize models not currently in cooldown
+        available_models = [m for m in self.model_list if self.model_cooldowns.get(m, 0) <= now]
+        if not available_models:
+            # If all models are in cooldown, try the one whose cooldown expires soonest
+            available_models = sorted(self.model_list, key=lambda m: self.model_cooldowns.get(m, 0))
+
+        for model_name in available_models:
             for attempt in range(max_retries_per_model + 1):
                 try:
                     prompt = f"Translate the following text to Korean. Output ONLY the translation without any explanation or quotes:\n\n{text}"
@@ -28,9 +41,15 @@ class Translator:
                         contents=prompt
                     )
                     
-                    if response.text:
+                    if response.text and response.text.strip():
+                        # Clear cooldown if previously marked
+                        self.model_cooldowns.pop(model_name, None)
+                        if model_name != self.model_list[0]:
+                            print(f"[{model_name}] Translation succeeded (fallback).")
                         return response.text.strip()
-                    return ""
+                    
+                    print(f"[{model_name}] Received empty response, trying next model...")
+                    break
 
                 except Exception as e:
                     err_str = str(e).upper()
@@ -44,11 +63,13 @@ class Translator:
                             time.sleep(sleep_time)
                             continue
                         else:
-                            print(f"[{model_name}] Limit/Error reached. Falling back to next model...")
+                            self.model_cooldowns[model_name] = time.time() + self.cooldown_seconds
+                            print(f"[{model_name}] Limit/Error reached. Cooling down for {self.cooldown_seconds}s. Falling back to next model...")
                             break # Move to the next model in model_list
                     
                     print(f"Translation error with {model_name}: {e}")
-                    # For other errors, we also try the next model just in case it's model-specific
+                    # For non-retriable errors, also apply cooldown so subsequent messages don't repeat it
+                    self.model_cooldowns[model_name] = time.time() + self.cooldown_seconds
                     break 
         
         return ""
