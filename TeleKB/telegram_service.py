@@ -1,5 +1,14 @@
 from telethon import TelegramClient
-from telethon.tl.types import Channel, Chat, PeerChannel
+from telethon.tl.types import (
+    Channel,
+    Chat,
+    MessageMediaPhoto,
+    PeerChannel,
+    Photo,
+    PhotoCachedSize,
+    PhotoSize,
+    PhotoSizeProgressive,
+)
 import asyncio
 import threading
 from typing import List, Optional
@@ -183,7 +192,79 @@ class TelegramService:
         )
         return future.result()
 
-    async def _download_media_coro(self, message, output_path):
+    @staticmethod
+    def select_photo_size(photo, max_size_bytes: Optional[int] = None) -> dict:
+        """Select the largest usable photo size within max_size_bytes, or skip if none fits."""
+        if isinstance(photo, MessageMediaPhoto):
+            photo = photo.photo
+        if not isinstance(photo, Photo) or not getattr(photo, "sizes", None):
+            return {
+                "status": "no_usable_size",
+                "thumb_type": None,
+                "selected_bytes": None,
+                "original_bytes": None,
+                "smallest_bytes": None,
+            }
+
+        candidates = []
+        for s in photo.sizes:
+            thumb_type = getattr(s, "type", None)
+            if not thumb_type:
+                continue
+            if isinstance(s, PhotoSize):
+                byte_size = s.size
+            elif isinstance(s, PhotoSizeProgressive):
+                byte_size = max(s.sizes) if s.sizes else 0
+            elif isinstance(s, PhotoCachedSize):
+                byte_size = len(s.bytes) if getattr(s, "bytes", None) else 0
+            else:
+                # Skip PhotoStrippedSize, PhotoPathSize, PhotoSizeEmpty, VideoSize, etc.
+                continue
+
+            if byte_size > 0:
+                candidates.append((thumb_type, byte_size))
+
+        if not candidates:
+            return {
+                "status": "no_usable_size",
+                "thumb_type": None,
+                "selected_bytes": None,
+                "original_bytes": None,
+                "smallest_bytes": None,
+            }
+
+        largest_type, largest_bytes = max(candidates, key=lambda item: item[1])
+
+        if max_size_bytes is None or largest_bytes <= max_size_bytes:
+            return {
+                "status": "original",
+                "thumb_type": largest_type,
+                "selected_bytes": largest_bytes,
+                "original_bytes": largest_bytes,
+                "smallest_bytes": None,
+            }
+
+        within_limit = [(t, b) for t, b in candidates if b <= max_size_bytes]
+        if within_limit:
+            best_type, best_bytes = max(within_limit, key=lambda item: item[1])
+            return {
+                "status": "downsized",
+                "thumb_type": best_type,
+                "selected_bytes": best_bytes,
+                "original_bytes": largest_bytes,
+                "smallest_bytes": None,
+            }
+
+        _, smallest_bytes = min(candidates, key=lambda item: item[1])
+        return {
+            "status": "skipped",
+            "thumb_type": None,
+            "selected_bytes": None,
+            "original_bytes": largest_bytes,
+            "smallest_bytes": smallest_bytes,
+        }
+
+    async def _download_media_coro(self, message, output_path, thumb=None):
         if not self.is_connected:
              await self.client.connect()
              if await self.client.is_user_authorized():
@@ -193,16 +274,16 @@ class TelegramService:
             return None
 
         try:
-            path = await self.client.download_media(message, file=output_path)
+            path = await self.client.download_media(message, file=output_path, thumb=thumb)
             return path
         except Exception as e:
             print(f"Download media error: {e}")
             return None
 
-    def download_media(self, message, output_path):
+    def download_media(self, message, output_path, thumb=None):
         self._wait_client()
         future = asyncio.run_coroutine_threadsafe(
-            self._download_media_coro(message, output_path), 
+            self._download_media_coro(message, output_path, thumb=thumb), 
             self.loop
         )
         return future.result()

@@ -25,10 +25,15 @@ class MainWindow:
         self.translator = Translator()
         
         self.settings = Settings()
+        if self.settings.get("max_image_size_mb") is None:
+            self.settings.set("max_image_size_mb", Settings.DEFAULT_MAX_IMAGE_SIZE_MB)
         
         saved_output = self.settings.get("output_dir")
         default_output = os.path.join(os.getcwd(), "output")
         self.output_dir = tk.StringVar(value=saved_output if saved_output else default_output)
+        self.max_image_size_mb = tk.StringVar(
+            value=str(Settings.normalize_number(self.settings.get_max_image_size_mb()))
+        )
         self.is_running = False
         self.log_queue = queue.Queue()
         self.channel_window = None
@@ -42,14 +47,41 @@ class MainWindow:
         self.sync_from_file()
 
     def create_widgets(self):
-        frame_top = ttk.LabelFrame(self.root, text="Output Directory", padding=10)
-        frame_top.pack(fill=tk.X, padx=10, pady=5)
-        
-        entry_dir = ttk.Entry(frame_top, textvariable=self.output_dir)
-        entry_dir.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
-        
-        btn_browse = ttk.Button(frame_top, text="Browse", command=self.browse_dir)
-        btn_browse.pack(side=tk.RIGHT)
+        frame_settings = ttk.LabelFrame(self.root, text="Settings", padding=10)
+        frame_settings.pack(fill=tk.X, padx=10, pady=5)
+
+        frame_dir = ttk.Frame(frame_settings)
+        frame_dir.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(frame_dir, text="Output Directory:", width=18).pack(side=tk.LEFT)
+
+        self.entry_dir = ttk.Entry(frame_dir, textvariable=self.output_dir)
+        self.entry_dir.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        self.entry_dir.bind("<FocusOut>", lambda e: self._save_output_dir_if_valid())
+        self.entry_dir.bind("<Return>", lambda e: self._save_output_dir_if_valid())
+
+        self.btn_browse = ttk.Button(frame_dir, text="Browse", command=self.browse_dir)
+        self.btn_browse.pack(side=tk.RIGHT)
+
+        frame_img = ttk.Frame(frame_settings)
+        frame_img.pack(fill=tk.X)
+
+        ttk.Label(frame_img, text="Max Image Size (MB):", width=18).pack(side=tk.LEFT)
+
+        self.spin_max_image_size = ttk.Spinbox(
+            frame_img,
+            from_=0,
+            to=100,
+            increment=1,
+            width=8,
+            textvariable=self.max_image_size_mb,
+            command=self._save_max_image_size_if_valid,
+        )
+        self.spin_max_image_size.pack(side=tk.LEFT, padx=(0, 8))
+        self.spin_max_image_size.bind("<FocusOut>", lambda e: self._save_max_image_size_if_valid())
+        self.spin_max_image_size.bind("<Return>", lambda e: self._save_max_image_size_if_valid())
+
+        ttk.Label(frame_img, text="(Default: 5, 0 = Disable)").pack(side=tk.LEFT)
         
         frame_controls = ttk.Frame(self.root, padding=10)
         frame_controls.pack(fill=tk.X, padx=10, pady=5)
@@ -105,13 +137,56 @@ class MainWindow:
                 
         self.channel_window = ChannelWindow(self.root, self.db, self.telegram_service)
 
+    def _save_output_dir_if_valid(self):
+        out_dir = self.output_dir.get().strip()
+        if out_dir and out_dir != self.settings.get("output_dir"):
+            self.settings.set("output_dir", out_dir)
+
+    def _save_max_image_size_if_valid(self):
+        parsed = Settings.parse_max_image_size_mb(self.max_image_size_mb.get().strip())
+        if parsed is not None:
+            normalized = Settings.normalize_number(parsed)
+            self.max_image_size_mb.set(str(normalized))
+            self.settings.set("max_image_size_mb", normalized)
+
+    def _set_running_ui_state(self, running: bool):
+        btn_state = tk.DISABLED if running else tk.NORMAL
+        self.btn_run.configure(state=btn_state)
+        self.btn_channels.configure(state=btn_state)
+        self.entry_dir.configure(state=btn_state)
+        self.btn_browse.configure(state=btn_state)
+        self.spin_max_image_size.configure(state=btn_state)
+
     def start_collection(self):
         if self.is_running:
             return
+
+        out_dir = self.output_dir.get().strip()
+        if not out_dir:
+            messagebox.showerror("Invalid Setting", "Please specify an Output Directory.")
+            return
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror("Invalid Setting", f"Cannot access Output Directory:\n{e}")
+            return
+
+        parsed_limit = Settings.parse_max_image_size_mb(self.max_image_size_mb.get().strip())
+        if parsed_limit is None:
+            messagebox.showerror(
+                "Invalid Setting",
+                "Max Image Size (MB) must be 0 (disable) or a positive number."
+            )
+            return
+
+        normalized_limit = Settings.normalize_number(parsed_limit)
+        self.output_dir.set(out_dir)
+        self.max_image_size_mb.set(str(normalized_limit))
+        self.settings.set("output_dir", out_dir)
+        self.settings.set("max_image_size_mb", normalized_limit)
             
         self.is_running = True
-        self.btn_run.configure(state=tk.DISABLED)
-        self.btn_channels.configure(state=tk.DISABLED)
+        self._set_running_ui_state(True)
         self.lbl_status.config(text="Running...")
         self.log("Starting collection...")
         
@@ -141,6 +216,13 @@ class MainWindow:
                 self.finish_collection()
                 return
 
+            max_image_size_mb = self.settings.get_max_image_size_mb()
+            max_image_bytes = int(max_image_size_mb * 1024 * 1024)
+            if max_image_size_mb == 0:
+                self.log("Image download disabled (Max Image Size: 0 MB).")
+            else:
+                self.log(f"Image size limit: {max_image_size_mb:g} MB")
+
             channels = self.db.get_channels(only_enabled=True)
             if not channels:
                 self.log("No enabled channels found.")
@@ -153,6 +235,7 @@ class MainWindow:
             for ch in channels:
                 ch_id = ch['channel_id']
                 ch_title = ch['title']
+                ch_username = ch['username'] if 'username' in ch.keys() else None
                 last_id = ch['last_message_id']
                 
                 messages, remote_title = self.telegram_service.fetch_messages(ch_id, min_id=last_id)
@@ -195,25 +278,62 @@ class MainWindow:
                         self.log(f"    Skipping translation for {msg_id} (Korean detected).")
                     
                     image_paths = []
-                    if msg.photo:
-                        # Use same date logic as FileManager
-                        sub_folder = FileManager.get_target_directory_name(msg.date)
-                        images_dir = os.path.join(self.output_dir.get(), sub_folder, "images")
-                        
-                        if not os.path.exists(images_dir):
-                            os.makedirs(images_dir)
-                            
-                        # Use msg_id for unique filename
-                        img_filename = f"{ch_id}_{msg_id}.jpg"
-                        img_path = os.path.join(images_dir, img_filename)
-                        
-                        self.log(f"    Downloading image for {msg_id}...")
-                        downloaded_path = self.telegram_service.download_media(msg, img_path)
-                        
-                        if downloaded_path:
-                            image_paths.append(downloaded_path)
+                    image_notices = []
+                    if msg.photo and max_image_size_mb > 0:
+                        plan = TelegramService.select_photo_size(msg.photo, max_image_bytes)
+                        msg_link = f"https://t.me/{ch_username}/{msg_id}" if ch_username else None
+                        status = plan["status"]
+
+                        if status == "skipped":
+                            orig_mb = plan["original_bytes"] / (1024 * 1024)
+                            smallest_mb = plan["smallest_bytes"] / (1024 * 1024)
+                            self.log(
+                                f"    Skipping image for {msg_id}: smallest usable size ({smallest_mb:.2f} MB) "
+                                f"exceeds {max_image_size_mb:g} MB limit (original: {orig_mb:.2f} MB)."
+                            )
+                            notice = (
+                                f"이미지 다운로드 생략: 용량 제한({max_image_size_mb:g}MB)을 초과하며 "
+                                f"대체 가능한 작은 버전을 찾지 못했습니다. (원본: {orig_mb:.2f} MB, 최소: {smallest_mb:.2f} MB)"
+                            )
+                            if msg_link:
+                                notice += f" - [원본 메시지 보기]({msg_link})"
+                            image_notices.append(notice)
+                        elif status == "no_usable_size":
+                            self.log(f"    Skipping image for {msg_id}: no usable photo size found.")
+                            notice = "이미지 다운로드 생략: 다운로드 가능한 이미지 크기 정보를 찾지 못했습니다."
+                            if msg_link:
+                                notice += f" - [원본 메시지 보기]({msg_link})"
+                            image_notices.append(notice)
                         else:
-                             self.log(f"    Image download failed for {msg_id}")
+                            # Use same date logic as FileManager
+                            sub_folder = FileManager.get_target_directory_name(msg.date)
+                            images_dir = os.path.join(self.output_dir.get(), sub_folder, "images")
+
+                            if not os.path.exists(images_dir):
+                                os.makedirs(images_dir)
+
+                            # Use msg_id for unique filename
+                            img_filename = f"{ch_id}_{msg_id}.jpg"
+                            img_path = os.path.join(images_dir, img_filename)
+
+                            orig_mb = plan["original_bytes"] / (1024 * 1024)
+                            sel_mb = plan["selected_bytes"] / (1024 * 1024)
+                            if status == "downsized":
+                                self.log(
+                                    f"    Original image for {msg_id} ({orig_mb:.2f} MB) exceeds {max_image_size_mb:g} MB. "
+                                    f"Downloading smaller version ({sel_mb:.2f} MB)..."
+                                )
+                            else:
+                                self.log(f"    Downloading image for {msg_id} ({sel_mb:.2f} MB)...")
+
+                            downloaded_path = self.telegram_service.download_media(
+                                msg, img_path, thumb=plan["thumb_type"]
+                            )
+
+                            if downloaded_path:
+                                image_paths.append(downloaded_path)
+                            else:
+                                self.log(f"    Image download failed for {msg_id}")
                     
                     try:
                         fpath = FileManager.save_markdown(
@@ -224,7 +344,8 @@ class MainWindow:
                             message_date=msg.date,
                             output_dir=self.output_dir.get(),
                             is_korean_skipped=is_kr,
-                            image_paths=image_paths
+                            image_paths=image_paths,
+                            image_notices=image_notices
                         )
 
                         self.db.save_message_log(ch_id, msg_id, fpath)
@@ -250,8 +371,7 @@ class MainWindow:
     def finish_collection(self):
         self.is_running = False
         def _update():
-            self.btn_run.configure(state=tk.NORMAL)
-            self.btn_channels.configure(state=tk.NORMAL)
+            self._set_running_ui_state(False)
             self.lbl_status.config(text="Ready")
             self.log("Collection finished.")
             self.sync_to_file()

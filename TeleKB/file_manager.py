@@ -15,7 +15,8 @@ class FileManager:
     def save_markdown(channel_name: str, message_text: str, translated_text: str, 
                       message_id: int, message_date: datetime.datetime, 
                       output_dir: str, is_korean_skipped: bool = False,
-                      image_paths: list = None) -> str:
+                      image_paths: list = None,
+                      image_notices: list = None) -> str:
         
         # 1. Prepare filename & directory
         folder_name = FileManager.get_target_directory_name(message_date)
@@ -54,9 +55,9 @@ class FileManager:
         else:
             content += f"{translated_text}\n"
 
-        if image_paths:
+        if image_paths or image_notices:
             content += "\n### Images\n\n"
-            for img_path in image_paths:
+            for img_path in (image_paths or []):
                 # Calculate relative path for markdown
                 try:
                     rel_path = os.path.relpath(img_path, target_dir)
@@ -68,6 +69,8 @@ class FileManager:
                     # Fallback to absolute or just ignore?
                     # Ideally we put images in subfolder of output_dir so it should be fine.
                     content += f"![Image]({img_path})\n\n"
+            for notice in (image_notices or []):
+                content += f"> {notice}\n\n"
             
         with open(filepath, "a", encoding="utf-8") as f:
             f.write(content)
