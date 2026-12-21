@@ -37,15 +37,69 @@ class TelegramService:
         self.loop.run_forever()
 
     async def _init_client(self):
-        self.client = TelegramClient('telekb_session', Config.API_ID, Config.API_HASH, loop=self.loop)
+        self.client = TelegramClient(
+            'telekb_session',
+            Config.API_ID,
+            Config.API_HASH,
+            loop=self.loop,
+            receive_updates=False,
+        )
         self._client_ready.set()
 
     def _wait_client(self):
         self._client_ready.wait()
         return self.client
 
+    async def _ensure_connected(self) -> bool:
+        if not self.client:
+            return False
+        if not self.client.is_connected():
+            await self.client.connect()
+        if not self.is_connected:
+            if await self.client.is_user_authorized():
+                self.is_connected = True
+        return self.is_connected
+
+    async def _disconnect_coro(self):
+        if self.client and self.client.is_connected():
+            await self.client.disconnect()
+        self.is_connected = False
+
+    def disconnect(self):
+        if not self._client_ready.is_set() or self.loop.is_closed():
+            self.is_connected = False
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._disconnect_coro(), self.loop)
+            future.result(timeout=10)
+        except Exception as e:
+            print(f"Disconnect error: {e}")
+            self.is_connected = False
+
+    def close(self):
+        """Disconnect Telegram client and stop background asyncio event loop."""
+        self.disconnect()
+        if self.client and getattr(self.client, "session", None):
+            try:
+                self.client.session.close()
+            except Exception as e:
+                print(f"Session close error: {e}")
+        if not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except RuntimeError:
+                pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=3)
+        if not self.loop.is_closed():
+            try:
+                self.loop.close()
+            except RuntimeError:
+                pass
+
     async def _connect_coro(self, phone_callback, code_callback, password_callback):
-        await self.client.connect()
+        if not self.client.is_connected():
+            await self.client.connect()
         if not await self.client.is_user_authorized():
             if phone_callback:
                 try:
@@ -71,12 +125,7 @@ class TelegramService:
         return future.result()
 
     async def _get_subscribed_channels_coro(self, include_groups):
-        if not self.is_connected:
-             await self.client.connect()
-             if await self.client.is_user_authorized():
-                 self.is_connected = True
-        
-        if not self.is_connected:
+        if not await self._ensure_connected():
             return []
 
         dialogs = await self.client.get_dialogs()
@@ -103,12 +152,7 @@ class TelegramService:
         return future.result()
 
     async def _fetch_messages_coro(self, channel_id, min_id, limit):
-        if not self.is_connected:
-             await self.client.connect()
-             if await self.client.is_user_authorized():
-                 self.is_connected = True
-
-        if not self.is_connected:
+        if not await self._ensure_connected():
             return [], None
              
         entity = None
@@ -138,12 +182,7 @@ class TelegramService:
         return future.result()
 
     async def _get_channel_title_coro(self, channel_id):
-        if not self.is_connected:
-             await self.client.connect()
-             if await self.client.is_user_authorized():
-                 self.is_connected = True
-
-        if not self.is_connected:
+        if not await self._ensure_connected():
             return None
 
         try:
@@ -166,12 +205,7 @@ class TelegramService:
         return future.result()
 
     async def _get_latest_id_coro(self, channel_id):
-        if not self.is_connected:
-             await self.client.connect()
-             if await self.client.is_user_authorized():
-                 self.is_connected = True
-
-        if not self.is_connected:
+        if not await self._ensure_connected():
             return 0
 
         try:
@@ -265,12 +299,7 @@ class TelegramService:
         }
 
     async def _download_media_coro(self, message, output_path, thumb=None):
-        if not self.is_connected:
-             await self.client.connect()
-             if await self.client.is_user_authorized():
-                 self.is_connected = True
-
-        if not self.is_connected:
+        if not await self._ensure_connected():
             return None
 
         try:

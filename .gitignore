@@ -12,6 +12,9 @@ env/
 
 # User Data & Database
 telekb.db
+*.db-wal
+*.db-shm
+*.db-journal
 settings.json
 output/
 *.session

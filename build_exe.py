@@ -25,7 +25,8 @@ def build():
         '--hidden-import=sqlite3',
         '--hidden-import=tkinter',
         '--hidden-import=telethon',
-        '--hidden-import=google.generativeai',
+        '--hidden-import=cryptg',
+        '--hidden-import=google.genai',
         
         # Exclude module: tk (no need to exclude standard lib usually, but just in case)
     ])

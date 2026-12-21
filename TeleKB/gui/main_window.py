@@ -15,6 +15,9 @@ from .channel_window import ChannelWindow
 from ..settings import Settings
 
 class MainWindow:
+    MAX_LOG_LINES = 1000
+    LOG_BATCH_LIMIT = 100
+
     def __init__(self, root):
         self.root = root
         self.root.title("TeleKB")
@@ -35,10 +38,13 @@ class MainWindow:
             value=str(Settings.normalize_number(self.settings.get_max_image_size_mb()))
         )
         self.is_running = False
+        self._closing = False
+        self._queue_after_id = None
         self.log_queue = queue.Queue()
         self.channel_window = None
         
         self.create_widgets()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.check_queue()
         
         if not os.path.exists(self.output_dir.get()):
@@ -116,13 +122,51 @@ class MainWindow:
         self.log_queue.put(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {message}")
 
     def check_queue(self):
-        while not self.log_queue.empty():
-            msg = self.log_queue.get()
+        if self._closing:
+            return
+
+        batch = []
+        for _ in range(self.LOG_BATCH_LIMIT):
+            try:
+                batch.append(self.log_queue.get_nowait())
+            except queue.Empty:
+                break
+
+        if batch:
             self.txt_log.configure(state=tk.NORMAL)
-            self.txt_log.insert(tk.END, msg + "\n")
+            self.txt_log.insert(tk.END, "\n".join(batch) + "\n")
+            total_lines = int(self.txt_log.index("end-1c").split(".")[0])
+            if total_lines > self.MAX_LOG_LINES:
+                excess = total_lines - self.MAX_LOG_LINES
+                self.txt_log.delete("1.0", f"{excess + 1}.0")
             self.txt_log.see(tk.END)
             self.txt_log.configure(state=tk.DISABLED)
-        self.root.after(100, self.check_queue)
+
+        if not self.log_queue.empty():
+            delay_ms = 50
+        elif self.is_running:
+            delay_ms = 100
+        else:
+            delay_ms = 250
+        self._queue_after_id = self.root.after(delay_ms, self.check_queue)
+
+    def on_close(self):
+        self._closing = True
+        if self._queue_after_id is not None:
+            try:
+                self.root.after_cancel(self._queue_after_id)
+            except tk.TclError:
+                pass
+            self._queue_after_id = None
+        try:
+            self.telegram_service.close()
+        except Exception as e:
+            print(f"Error closing Telegram service: {e}")
+        try:
+            self.db.close()
+        except Exception as e:
+            print(f"Error closing database: {e}")
+        self.root.destroy()
 
     def open_channel_window(self):
         if self.channel_window is not None:
@@ -190,9 +234,9 @@ class MainWindow:
         self.lbl_status.config(text="Running...")
         self.log("Starting collection...")
         
-        threading.Thread(target=self.run_collection_thread, daemon=True).start()
+        threading.Thread(target=self.run_collection_thread, args=(out_dir,), daemon=True).start()
 
-    def run_collection_thread(self):
+    def run_collection_thread(self, out_dir: str):
         try:
             self.log("Connecting to Telegram...")
             
@@ -213,7 +257,6 @@ class MainWindow:
             
             if not connected:
                 self.log("Login failed or cancelled.")
-                self.finish_collection()
                 return
 
             max_image_size_mb = self.settings.get_max_image_size_mb()
@@ -226,7 +269,6 @@ class MainWindow:
             channels = self.db.get_channels(only_enabled=True)
             if not channels:
                 self.log("No enabled channels found.")
-                self.finish_collection()
                 return
 
             total_channels = len(channels)
@@ -254,12 +296,18 @@ class MainWindow:
                     
                 max_id = last_id
                 success_count = 0
+                pending_commits = 0
                 
                 for msg in messages:
                     text = msg.message
                     msg_id = msg.id
                     
                     if not text: 
+                        continue
+
+                    if self.db.is_message_processed(ch_id, msg_id):
+                        if msg_id > max_id:
+                            max_id = msg_id
                         continue
                         
                     # Convert to Markdown for preserving links
@@ -307,7 +355,7 @@ class MainWindow:
                         else:
                             # Use same date logic as FileManager
                             sub_folder = FileManager.get_target_directory_name(msg.date)
-                            images_dir = os.path.join(self.output_dir.get(), sub_folder, "images")
+                            images_dir = os.path.join(out_dir, sub_folder, "images")
 
                             if not os.path.exists(images_dir):
                                 os.makedirs(images_dir)
@@ -342,22 +390,28 @@ class MainWindow:
                             translated_text=translated,
                             message_id=msg_id,
                             message_date=msg.date,
-                            output_dir=self.output_dir.get(),
+                            output_dir=out_dir,
                             is_korean_skipped=is_kr,
                             image_paths=image_paths,
                             image_notices=image_notices
                         )
 
-                        self.db.save_message_log(ch_id, msg_id, fpath)
+                        self.db.save_message_log(ch_id, msg_id, fpath, commit=False)
                         success_count += 1
+                        pending_commits += 1
                         if msg_id > max_id:
                             max_id = msg_id
+                        if pending_commits >= 10:
+                            self.db.update_last_message_id(ch_id, max_id, commit=True)
+                            pending_commits = 0
                     except Exception as e:
                         self.log(f"    Error saving file for {msg_id}: {e}")
                 
                 if max_id > last_id:
-                    self.db.update_last_message_id(ch_id, max_id)
+                    self.db.update_last_message_id(ch_id, max_id, commit=True)
                     self.log(f"  Updated last_message_id to {max_id}")
+                elif pending_commits > 0:
+                    self.db.commit()
                 
                 processed_count += 1
                 
@@ -366,16 +420,24 @@ class MainWindow:
             import traceback
             traceback.print_exc()
         finally:
+            self.telegram_service.disconnect()
             self.finish_collection()
 
     def finish_collection(self):
         self.is_running = False
+        if self._closing:
+            return
         def _update():
+            if self._closing:
+                return
             self._set_running_ui_state(False)
             self.lbl_status.config(text="Ready")
             self.log("Collection finished.")
             self.sync_to_file()
-        self.root.after(0, _update)
+        try:
+            self.root.after(0, _update)
+        except tk.TclError:
+            pass
 
     def sync_from_file(self):
         output_path = self.output_dir.get()

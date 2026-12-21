@@ -14,6 +14,7 @@ class AddChannelDialog:
         self.on_add_callback = on_add_callback
         
         self.channels_data = [] 
+        self._is_loading = False
         
         self.create_widgets()
         self.load_channels()
@@ -56,20 +57,31 @@ class AddChannelDialog:
         self.lbl_status = ttk.Label(frame_btns, text="Loading...")
         self.lbl_status.pack(side=tk.LEFT)
 
+    def _schedule_ui(self, callback):
+        try:
+            self.top.after(0, callback)
+        except tk.TclError:
+            pass
+
     def load_channels(self):
-        # Run in thread
+        if self._is_loading:
+            return
+        self._is_loading = True
         self.tree.delete(*self.tree.get_children())
         self.lbl_status.config(text="Fetching channels from Telegram...")
-        threading.Thread(target=self._fetch_channels_thread, daemon=True).start()
+        include_groups = self.var_include_groups.get()
+        threading.Thread(
+            target=self._fetch_channels_thread,
+            args=(include_groups,),
+            daemon=True,
+        ).start()
 
-    def _fetch_channels_thread(self):
+    def _fetch_channels_thread(self, include_groups: bool):
         try:
-            # No need for asyncio loop here, service handles it.
-            
             # Auth callbacks
             def _request_ui_input(prompt_type):
                 f = concurrent.futures.Future()
-                self.top.after(0, lambda: self._show_login_dialog(prompt_type, f))
+                self._schedule_ui(lambda: self._show_login_dialog(prompt_type, f))
                 return f.result()
 
             phone_cb = lambda: _request_ui_input("phone")
@@ -84,18 +96,23 @@ class AddChannelDialog:
             )
             
             if not connected:
-                self.top.after(0, lambda: self.lbl_status.config(text=f"Error: Login failed"))
+                self._schedule_ui(lambda: self._finish_load_error("Error: Login failed"))
                 return
 
-            include_groups = self.var_include_groups.get()
             channels = self.telegram_service.get_subscribed_channels(include_groups=include_groups)
             
             self.channels_data = channels
-            self.top.after(0, self._populate_tree, channels)
+            self._schedule_ui(lambda: self._populate_tree(channels))
             
         except Exception as e:
             print(f"Error fetching channels: {e}")
-            self.top.after(0, lambda: self.lbl_status.config(text=f"Error: {e}"))
+            err_msg = f"Error: {e}"
+            self._schedule_ui(lambda: self._finish_load_error(err_msg))
+
+    def _finish_load_error(self, message: str):
+        self._is_loading = False
+        if self.top.winfo_exists():
+            self.lbl_status.config(text=message)
 
     def _show_login_dialog(self, prompt_type, future):
         dialog = tk.Toplevel(self.top)
@@ -138,6 +155,9 @@ class AddChannelDialog:
         dialog.protocol("WM_DELETE_WINDOW", on_close)
 
     def _populate_tree(self, channels):
+        self._is_loading = False
+        if not self.top.winfo_exists():
+            return
         self.lbl_status.config(text=f"Found {len(channels)} channels.")
         for ch in channels:
             ctype = "Channel"
@@ -151,22 +171,19 @@ class AddChannelDialog:
         selected_items = self.tree.selection()
         if not selected_items:
             return
-            
-        self.lbl_status.config(text="Adding channels...")
-        threading.Thread(target=self._add_selected_thread, args=(selected_items,), daemon=True).start()
 
-    def _add_selected_thread(self, selected_items):
+        selected_entries = []
+        for item_id in selected_items:
+            vals = self.tree.item(item_id)['values']
+            selected_entries.append((vals[0], int(vals[2])))
+
+        self.lbl_status.config(text="Adding channels...")
+        threading.Thread(target=self._add_selected_thread, args=(selected_entries,), daemon=True).start()
+
+    def _add_selected_thread(self, selected_entries):
         count = 0
         try:
-            # Ensure connected just in case (fast check if already connected)
-            # Or assume connected since list loaded.
-            
-            for item_id in selected_items:
-                item = self.tree.item(item_id)
-                vals = item['values']
-                title = vals[0]
-                cid = int(vals[2])
-                
+            for title, cid in selected_entries:
                 # Find entity object
                 entity = None
                 for ch in self.channels_data:
@@ -184,12 +201,13 @@ class AddChannelDialog:
                 except Exception as e:
                     print(f"Error adding {title}: {e}")
             
-            self.top.after(0, lambda: self._finish_add(count))
+            self._schedule_ui(lambda: self._finish_add(count))
             
         except Exception as e:
             print(f"Error in add thread: {e}")
-            self.top.after(0, lambda: messagebox.showerror("Error", f"Failed to add channels: {e}"))
-            self.top.after(0, lambda: self.lbl_status.config(text=f"Error: {e}"))
+            err_str = str(e)
+            self._schedule_ui(lambda: messagebox.showerror("Error", f"Failed to add channels: {err_str}"))
+            self._schedule_ui(lambda: self.lbl_status.config(text=f"Error: {err_str}"))
 
     def _finish_add(self, count):
         messagebox.showinfo("Result", f"Added {count} channels.")

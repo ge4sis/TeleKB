@@ -11,6 +11,7 @@ class ChannelWindow:
         
         self.db = db
         self.telegram_service = telegram_service
+        self._is_refreshing = False
         
         self.create_widgets()
         self._reload_tree() # Load local data immediately
@@ -46,12 +47,24 @@ class ChannelWindow:
         self.lbl_status = ttk.Label(self.top, text="Ready")
         self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X, padx=10, pady=5)
 
+    def _schedule_ui(self, callback):
+        try:
+            self.top.after(0, callback)
+        except tk.TclError:
+            pass
+
     def refresh_list(self):
-        # Run sync in thread
+        if self._is_refreshing:
+            return
+        self._is_refreshing = True
         if self.top.winfo_exists():
             self.lbl_status.config(text="Syncing with Telegram...")
         
         threading.Thread(target=self._sync_refresh_thread, daemon=True).start()
+
+    def _finish_refresh(self):
+        self._is_refreshing = False
+        self._reload_tree()
 
     def _sync_refresh_thread(self):
         try:
@@ -60,32 +73,14 @@ class ChannelWindow:
             local_map = {c['channel_id']: c for c in local_channels}
             
             if not local_map:
-                if self.top.winfo_exists():
-                     self.top.after(0, self._reload_tree)
+                self._schedule_ui(self._finish_refresh)
                 return
 
-            # 2. Get remote channels (subscribed)
-            # This might require auth. Using service.connect if needed? 
-            # service.get_subscribed_channels calls connect internally but needs callbacks if auth required.
-            # Assuming already authenticated if using this window, or it might fail if session invalid.
-            # Let's try to pass dummy callbacks or reuse the ones if we had them (we don't stored them).
-            
-            # Simple connect check
-            # We can't easily pop up login dialog from here without importing MainWindow logic or duplicating.
-            # For "Refresh", let's assume session is valid. If not, it might fail/return empty.
-            
             try:
-                # We need to include groups if we want to sync groups too.
-                # But get_subscribed_channels filters based on arg.
-                # We should get ALL dialogs to be safe? 
-                # Or just call twice?
-                # Let's call with include_groups=True to get everything user might have added.
                 remote_channels = self.telegram_service.get_subscribed_channels(include_groups=True)
             except Exception as e:
                 print(f"Sync error (remote fetch): {e}")
-                # Fallback to local reload
-                if self.top.winfo_exists():
-                    self.top.after(0, self._reload_tree)
+                self._schedule_ui(self._finish_refresh)
                 return
 
             remote_map = {c.id: c.title for c in remote_channels}
@@ -105,13 +100,11 @@ class ChannelWindow:
             if updates_count > 0:
                 print(f"Updated {updates_count} channel titles.")
                 
-            if self.top.winfo_exists():
-                self.top.after(0, self._reload_tree)
+            self._schedule_ui(self._finish_refresh)
             
         except Exception as e:
             print(f"Sync error: {e}")
-            if self.top.winfo_exists():
-                self.top.after(0, self._reload_tree)
+            self._schedule_ui(self._finish_refresh)
 
     def _reload_tree(self):
         if not self.top.winfo_exists():
